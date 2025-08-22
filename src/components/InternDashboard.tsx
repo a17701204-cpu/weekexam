@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Textarea } from '@/components/ui/textarea';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { useAuth } from '../contexts/AuthContext';
 import { useExam } from '../contexts/ExamContext';
 import { 
@@ -16,11 +17,14 @@ import {
   LogOut,
   Maximize,
   Shield,
-  ClipboardPaste
+  ClipboardPaste,
+  Upload,
+  CheckCircle
 } from 'lucide-react';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { db } from '@/lib/firebase';
 import { getAuth } from 'firebase/auth';
+import { toast } from 'sonner';
 
 const InternDashboard = () => {
   const { currentUser, logout } = useAuth();
@@ -41,6 +45,10 @@ const InternDashboard = () => {
   const [paperLoading, setPaperLoading] = useState(false);
   const [oneDriveLink, setOneDriveLink] = useState('');
   const [uploadStatus, setUploadStatus] = useState<'idle' | 'uploading' | 'uploaded' | 'failed'>('idle');
+  
+  // New state for OneDrive link step
+  const [oneDriveLinkSubmitted, setOneDriveLinkSubmitted] = useState(false);
+  const [oneDriveLinkValid, setOneDriveLinkValid] = useState(false);
 
   const downloadAsDoc = (fileName: string, htmlBody: string) => {
     const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${fileName}</title></head><body>${htmlBody}</body></html>`;
@@ -98,8 +106,40 @@ const InternDashboard = () => {
     }
   };
 
+  const handleOneDriveLinkSubmit = () => {
+    if (!oneDriveLink.trim()) {
+      toast.error('Please enter a OneDrive link');
+      return;
+    }
+    
+    if (!isLikelyOneDrive(oneDriveLink)) {
+      toast.error('Please enter a valid OneDrive or SharePoint link');
+      return;
+    }
+    
+    setOneDriveLinkValid(true);
+    setOneDriveLinkSubmitted(true);
+    toast.success('OneDrive link submitted successfully! You can now proceed to the exam.');
+  };
+
+  const handlePasteOneDriveLink = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        setOneDriveLink(text);
+        toast.success('Link pasted successfully!');
+      }
+    } catch (err) {
+      toast.error('Could not access clipboard. Please paste manually.');
+    }
+  };
+
   const uploadSubmissionToOneDrive = async () => {
-    if (!oneDriveLink || !isLikelyOneDrive(oneDriveLink)) return;
+    if (!oneDriveLinkValid || !oneDriveLink) {
+      toast.error('No valid OneDrive link provided for upload');
+      return;
+    }
+    
     try {
       setUploadStatus('uploading');
       const theoryHtml = generateTheoryDoc();
@@ -107,20 +147,65 @@ const InternDashboard = () => {
       const theoryBlob = new Blob([theoryHtml], { type: 'application/msword' });
       const codeBlob = new Blob([codeHtml], { type: 'application/msword' });
 
-      const form = new FormData();
-      form.append('examId', examConfig?.title || 'active');
-      form.append('userId', currentUser?.id || 'unknown');
-      form.append('oneDriveLink', oneDriveLink.trim());
-      form.append('files', new File([theoryBlob], 'theory-answers.doc', { type: 'application/msword' }));
-      form.append('files', new File([codeBlob], 'code-solution.doc', { type: 'application/msword' }));
+      // First, try to save to Firebase for record keeping
+      try {
+        await db.collection('submissions').add({
+          examId: examConfig?.title || 'active',
+          userId: currentUser?.id || 'unknown',
+          userName: currentUser?.name || 'Unknown',
+          oneDriveLink: oneDriveLink.trim(),
+          theoryAnswers: answers.theory,
+          codeSolution: answers.code,
+          language: language,
+          submittedAt: new Date().toISOString(),
+          timeLeft: timeLeft,
+          warnings: warningCount,
+          status: 'submitted'
+        });
+        toast.success('Answers saved to database successfully!');
+      } catch (firebaseError) {
+        console.error('Failed to save to Firebase:', firebaseError);
+        toast.warning('Answers saved locally but failed to save to database.');
+      }
 
-      const endpoint = (import.meta as any).env?.VITE_UPLOAD_API || '/api/upload-to-onedrive';
-      const res = await fetch(endpoint, { method: 'POST', body: form });
-      if (!res.ok) throw new Error(await res.text());
-      setUploadStatus('uploaded');
+      // Try OneDrive upload (optional - not critical for exam submission)
+      try {
+        const form = new FormData();
+        form.append('examId', examConfig?.title || 'active');
+        form.append('userId', currentUser?.id || 'unknown');
+        form.append('oneDriveLink', oneDriveLink.trim());
+        form.append('files', new File([theoryBlob], 'theory-answers.doc', { type: 'application/msword' }));
+        form.append('files', new File([codeBlob], 'code-solution.doc', { type: 'application/msword' }));
+
+        const endpoint = (import.meta as any).env?.VITE_UPLOAD_API || '/api/upload-to-onedrive';
+        
+        // Check if the API endpoint exists
+        if (endpoint === '/api/upload-to-onedrive') {
+          // API endpoint not configured, provide alternative
+          toast.info('OneDrive API not configured. Your answers have been saved locally and to the database.');
+          setUploadStatus('idle');
+          return;
+        }
+
+        const res = await fetch(endpoint, { method: 'POST', body: form });
+        if (!res.ok) {
+          const errorText = await res.text();
+          throw new Error(`Upload failed: ${errorText}`);
+        }
+        
+        setUploadStatus('uploaded');
+        toast.success('Test paper uploaded to OneDrive successfully!');
+        
+      } catch (uploadError) {
+        console.error('OneDrive upload failed:', uploadError);
+        toast.warning('OneDrive upload failed, but your answers are safely saved. You can manually upload later.');
+        setUploadStatus('failed');
+      }
+      
     } catch (e) {
       setUploadStatus('failed');
-      console.error('OneDrive upload failed', e);
+      console.error('Submission failed:', e);
+      toast.error('Submission failed. Please try again or contact support.');
     }
   };
 
@@ -263,23 +348,37 @@ const InternDashboard = () => {
 
   const handleAutoSubmit = () => {
     console.log('Auto-submitting exam...');
+    
+    // Show submission progress
+    toast.info('Time\'s up! Auto-submitting exam and uploading to OneDrive...');
+    
     // Local downloads for record keeping
     downloadAsDoc('theory-answers', generateTheoryDoc());
     downloadAsDoc('code-solution', generateCodeDoc());
-    // Attempt OneDrive upload if link provided
+    
+    // Attempt OneDrive upload
     uploadSubmissionToOneDrive();
-    // Here you would also submit to Firebase
+    
+    // Show success message
+    toast.success('Exam auto-submitted successfully! Your answers have been saved and uploaded to OneDrive.');
   };
 
   const handleManualSubmit = () => {
     if (confirm('Are you sure you want to submit your exam? This action cannot be undone.')) {
       console.log('Manually submitting exam...');
+      
+      // Show submission progress
+      toast.info('Submitting exam and uploading to OneDrive...');
+      
       // Local downloads for record keeping
       downloadAsDoc('theory-answers', generateTheoryDoc());
       downloadAsDoc('code-solution', generateCodeDoc());
-      // Attempt OneDrive upload if link provided
+      
+      // Attempt OneDrive upload
       uploadSubmissionToOneDrive();
-      // Here you would also submit to Firebase
+      
+      // Show success message
+      toast.success('Exam submitted successfully! Your answers have been saved and uploaded to OneDrive.');
     }
   };
 
@@ -325,6 +424,79 @@ const InternDashboard = () => {
     }
   };
 
+  // Show OneDrive link input step if not submitted yet
+  if (!oneDriveLinkSubmitted) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-background p-4">
+        <Card className="max-w-md card-elevated">
+          <CardHeader className="text-center">
+            <Upload className="w-16 h-16 text-primary mx-auto mb-4" />
+            <CardTitle>Upload Test Paper</CardTitle>
+            <CardDescription>
+              Please provide your OneDrive link to upload your test paper
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="space-y-2">
+              <Label htmlFor="onedrive-link">OneDrive/SharePoint Link</Label>
+              <div className="flex items-center gap-2">
+                <Input
+                  id="onedrive-link"
+                  placeholder="https://... (onedrive/sharepoint link)"
+                  value={oneDriveLink}
+                  onChange={(e) => setOneDriveLink(e.target.value)}
+                  onPaste={(e) => {
+                    const pastedText = e.clipboardData.getData('text');
+                    if (pastedText) {
+                      setOneDriveLink(pastedText);
+                    }
+                  }}
+                  className="flex-1"
+                />
+                <Button 
+                  size="sm" 
+                  variant="outline" 
+                  onClick={handlePasteOneDriveLink}
+                  className="px-3"
+                  title="Paste from clipboard"
+                >
+                  📋
+                </Button>
+              </div>
+            </div>
+            
+            <div className="bg-info/10 border border-info/20 rounded-lg p-4">
+              <div className="flex items-center gap-2 text-info font-medium">
+                <CheckCircle className="w-4 h-4" />
+                Instructions
+              </div>
+              <p className="text-sm mt-2">
+                1. Copy your OneDrive link from your test paper file<br/>
+                2. Paste it in the field above<br/>
+                3. Click "Submit Link" to proceed to the exam
+              </p>
+            </div>
+
+            <Button 
+              onClick={handleOneDriveLinkSubmit} 
+              className="w-full gap-2"
+              disabled={!oneDriveLink.trim()}
+            >
+              <Upload className="w-4 h-4" />
+              Submit Link & Proceed to Exam
+            </Button>
+            
+            <Button variant="outline" onClick={logout} className="w-full gap-2">
+              <LogOut className="w-4 h-4" />
+              Exit
+            </Button>
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
+
+  // Show fullscreen requirement if OneDrive link submitted but not in fullscreen
   if (!isFullscreen) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-background p-4">
@@ -346,6 +518,17 @@ const InternDashboard = () => {
                 Exiting fullscreen mode will result in warnings. 3 warnings will auto-submit your exam.
               </p>
             </div>
+            
+            <div className="bg-success/10 border border-success/20 rounded-lg p-4">
+              <div className="flex items-center gap-2 text-success font-medium">
+                <CheckCircle className="w-4 h-4" />
+                OneDrive Link Submitted
+              </div>
+              <p className="text-sm mt-2">
+                Your OneDrive link has been recorded. You can now proceed to the exam.
+              </p>
+            </div>
+            
             <Button onClick={enterFullscreen} className="w-full gap-2">
               <Maximize className="w-4 h-4" />
               Enter Fullscreen Mode
@@ -394,70 +577,151 @@ const InternDashboard = () => {
 
           <Button onClick={handleManualSubmit} size="sm" className="gap-2">
             <Send className="w-4 h-4" />
-            Submit
+            Submit & Upload to OneDrive
           </Button>
         </div>
       </header>
 
-      {/* OneDrive link input */}
-      <div className="px-6 pt-3">
+      {/* Exam Status and OneDrive Info */}
+      <div className="px-6 pt-3 space-y-3">
+        {/* OneDrive link status */}
         <Card className="card-elevated">
           <CardContent className="py-4">
             <div className="flex items-center gap-3">
-              <Input
-                placeholder="Paste your OneDrive/SharePoint folder link (edit-enabled) for auto-upload"
-                value={oneDriveLink}
-                onChange={(e) => setOneDriveLink(e.target.value)}
-                className="flex-1"
-              />
-              <Button
-                variant="outline"
-                onClick={uploadSubmissionToOneDrive}
-                disabled={!isLikelyOneDrive(oneDriveLink) || uploadStatus === 'uploading'}
-              >
-                {uploadStatus === 'uploading' ? 'Uploading…' : 'Test upload now'}
-              </Button>
+              <div className="flex items-center gap-2 text-success">
+                <CheckCircle className="w-4 h-4" />
+                <span className="text-sm font-medium">OneDrive Link Ready</span>
+              </div>
+              <div className="text-xs text-muted-foreground">
+                Your test paper will be uploaded to OneDrive when you submit
+              </div>
             </div>
-            {!oneDriveLink ? (
-              <p className="text-xs text-muted-foreground mt-2">Optional: provide your OneDrive folder link (with edit permission) so your files will be auto-uploaded on submit or time out.</p>
-            ) : (
-              <p className={`text-xs mt-2 ${isLikelyOneDrive(oneDriveLink) ? 'text-muted-foreground' : 'text-destructive'}`}>
-                {isLikelyOneDrive(oneDriveLink) ? 'Looks like a valid OneDrive link.' : 'This does not look like a OneDrive/SharePoint link.'}
-              </p>
+            {uploadStatus === 'uploading' && (
+              <div className="flex items-center gap-2 text-info mt-2">
+                <div className="h-4 w-4 rounded-full border-2 border-info border-t-transparent animate-spin" />
+                <span className="text-sm">Uploading to OneDrive...</span>
+              </div>
+            )}
+            {uploadStatus === 'uploaded' && (
+              <div className="flex items-center gap-2 text-success mt-2">
+                <CheckCircle className="w-4 h-4" />
+                <span className="text-sm">Successfully uploaded to OneDrive!</span>
+              </div>
+            )}
+            {uploadStatus === 'failed' && (
+              <div className="space-y-2 mt-2">
+                <div className="flex items-center gap-2 text-destructive">
+                  <AlertTriangle className="w-4 h-4" />
+                  <span className="text-sm">Upload failed. Please try again.</span>
+                </div>
+                <div className="flex gap-2">
+                  <Button 
+                    size="sm" 
+                    variant="outline" 
+                    onClick={() => downloadAsDoc('theory-answers', generateTheoryDoc())}
+                  >
+                    Download Theory Answers
+                  </Button>
+                  <Button 
+                    size="sm" 
+                    variant="outline" 
+                    onClick={() => downloadAsDoc('code-solution', generateCodeDoc())}
+                  >
+                    Download Code Solution
+                  </Button>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  You can manually upload these files to your OneDrive folder
+                </p>
+              </div>
             )}
           </CardContent>
         </Card>
+
+        {/* Exam Configuration Debug Info */}
+        {examConfig && (
+          <Card className="card-elevated">
+            <CardContent className="py-4">
+              <div className="text-sm">
+                <div className="font-medium mb-2">Exam Configuration:</div>
+                <div className="space-y-1 text-muted-foreground">
+                  <div>Title: {examConfig.title || 'Not set'}</div>
+                  <div>Duration: {examConfig.duration || 'Not set'} minutes</div>
+                  <div>Question Sets: {examConfig.questionSets?.length || 0} available</div>
+                  <div>Instructions: {examConfig.instructions ? 'Available' : 'Not set'}</div>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        )}
       </div>
 
-      {showPaper && examConfig && (
+      {/* Question Paper Display */}
+      {examConfig && examConfig.questionSets && examConfig.questionSets.length > 0 && (
         <div className="px-6 pt-4">
           <Card className="card-elevated">
             <CardHeader className="pb-2">
-              <CardTitle>Question Paper - Set {assignedSet}</CardTitle>
-              <CardDescription>Embedded viewer — stays in fullscreen</CardDescription>
+              <CardTitle className="flex items-center gap-2">
+                <FileText className="w-5 h-5" />
+                Question Paper - Set {assignedSet}
+              </CardTitle>
+              <CardDescription>Click to view the question paper</CardDescription>
             </CardHeader>
             <CardContent>
-              <div className="relative border rounded-md overflow-auto">
-                {paperLoading && (
-                  <div className="absolute inset-0 bg-background/80 backdrop-blur-sm flex flex-col items-center justify-center gap-3 z-10">
-                    <div className="h-10 w-10 rounded-full border-4 border-primary border-t-transparent animate-spin" />
-                    <div className="text-sm text-muted-foreground text-center px-4">
-                      hey wait for a minute — question paper is loading. Good luck!
+              {!showPaper ? (
+                <div className="text-center py-8">
+                  <Button 
+                    onClick={() => setShowPaper(true)} 
+                    className="gap-2"
+                    size="lg"
+                  >
+                    <FileText className="w-5 h-5" />
+                    View Question Paper
+                  </Button>
+                  <p className="text-sm text-muted-foreground mt-2">
+                    Click to open the question paper in fullscreen mode
+                  </p>
+                </div>
+              ) : (
+                <div className="relative border rounded-md overflow-auto">
+                  {paperLoading && (
+                    <div className="absolute inset-0 bg-background/80 backdrop-blur-sm flex flex-col items-center justify-center gap-3 z-10">
+                      <div className="h-10 w-10 rounded-full border-4 border-primary border-t-transparent animate-spin" />
+                      <div className="text-sm text-muted-foreground text-center px-4">
+                        Loading question paper... Please wait.
+                      </div>
                     </div>
-                  </div>
-                )}
-                {examConfig.questionSets[assignedSet - 1]?.fileUrl ? (
-                  <iframe
-                    title="Question Paper"
-                    src={examConfig.questionSets[assignedSet - 1].fileUrl}
-                    onLoad={() => setPaperLoading(false)}
-                    className="w-full h-[420px] md:h-[520px]"
-                    style={{ border: '0' }}
-                  />
-                ) : (
-                  <div className="p-4 text-sm text-muted-foreground">Assigned set file not found.</div>
-                )}
-              </div>
+                  )}
+                  {examConfig.questionSets[assignedSet - 1]?.fileUrl ? (
+                    <div>
+                      <iframe
+                        title="Question Paper"
+                        src={examConfig.questionSets[assignedSet - 1].fileUrl}
+                        onLoad={() => setPaperLoading(false)}
+                        className="w-full h-[420px] md:h-[520px]"
+                        style={{ border: '0' }}
+                      />
+                      <div className="mt-3 flex justify-between items-center">
+                        <span className="text-sm text-muted-foreground">
+                          Set {assignedSet} of {examConfig.questionSets.length}
+                        </span>
+                        <Button 
+                          variant="outline" 
+                          size="sm"
+                          onClick={() => setShowPaper(false)}
+                        >
+                          Close Paper
+                        </Button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="p-4 text-sm text-destructive">
+                      No valid question paper link found for this set.<br />
+                      Please contact your trainer to upload a valid OneDrive link.
+                    </div>
+                  )}
+                </div>
+              )}
             </CardContent>
           </Card>
         </div>

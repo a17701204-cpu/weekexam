@@ -1,5 +1,5 @@
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -20,7 +20,8 @@ import {
   Eye,
   LogOut,
   Settings,
-  BarChart3
+  BarChart3,
+  AlertTriangle
 } from 'lucide-react';
 
 const TrainerDashboard = () => {
@@ -35,13 +36,105 @@ const TrainerDashboard = () => {
     duration: 120,
     questionSets: [] as File[]
   });
+  const [lastSavedConfig, setLastSavedConfig] = useState<any>(null);
+  const [firebaseStatus, setFirebaseStatus] = useState<'connected' | 'disconnected' | 'unknown'>('unknown');
+
+
 
   const handleFileUpload = (_files: FileList | null) => {
     // Deprecated: using OneDrive links now
   };
 
+  // Check Firebase connection status
+  const checkFirebaseStatus = async () => {
+    try {
+      setSaveProgress('Checking Firebase connection...');
+      // Try to read from a known collection instead of creating a test document
+      await db.collection('exams').doc('active').get();
+      setFirebaseStatus('connected');
+      setSaveProgress('');
+      return true;
+    } catch (error) {
+      console.error('Firebase health check failed:', error);
+      setFirebaseStatus('disconnected');
+      setSaveProgress('');
+      return false;
+    }
+  };
+
+  // Recover exam config from localStorage
+  const recoverFromLocalStorage = () => {
+    try {
+      const backup = localStorage.getItem('exam_config_backup');
+      const fallback = localStorage.getItem('exam_config_fallback');
+      
+      if (backup) {
+        const config = JSON.parse(backup);
+        setExamConfig(config);
+        toast.success('Recovered exam configuration from backup');
+        return true;
+      } else if (fallback) {
+        const config = JSON.parse(fallback);
+        setExamConfig(config);
+        toast.success('Recovered exam configuration from fallback');
+        return true;
+      }
+      
+      toast.info('No saved configuration found in local storage');
+      return false;
+    } catch (error) {
+      console.error('Failed to recover from localStorage:', error);
+      toast.error('Failed to recover configuration');
+      return false;
+    }
+  };
+
+  // Manual retry to save to Firebase
+  const retryFirebaseSave = async () => {
+    if (!lastSavedConfig) {
+      toast.error('No configuration to retry saving');
+      return;
+    }
+    
+    try {
+      setSaving(true);
+      setSaveProgress('Retrying Firebase save...');
+      
+      // First check connection
+      const isConnected = await checkFirebaseStatus();
+      if (!isConnected) {
+        toast.error('Firebase is still disconnected. Please check your connection.');
+        return;
+      }
+      
+      // Try to save
+      await db.collection('exams').doc('active').set(lastSavedConfig);
+      setFirebaseStatus('connected');
+      toast.success('Successfully saved to Firebase after retry!');
+      
+    } catch (error) {
+      console.error('Retry save failed:', error);
+      toast.error('Retry failed. Firebase may still be unavailable.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const updateLink = (idx: number, value: string) => {
     setLinks(prev => prev.map((l, i) => (i === idx ? value : l)));
+  };
+
+  const handlePaste = async (idx: number) => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        updateLink(idx, text);
+        toast.success('Link pasted successfully!');
+      }
+    } catch (err) {
+      // Fallback: try to get clipboard data from paste event
+      console.log('Clipboard API not available, using fallback method');
+    }
   };
 
   const addLink = () => {
@@ -99,7 +192,6 @@ const TrainerDashboard = () => {
       if (invalid.length) {
         toast.warning(`Some links look invalid (not OneDrive/SharePoint):\n${invalid.join('\n')}`);
       }
-
       const payload = {
         title: examData.title,
         instructions: examData.instructions,
@@ -107,7 +199,6 @@ const TrainerDashboard = () => {
         questionSets: uploadedSets,
         updatedAt: new Date().toISOString(),
       };
-
       setSaveProgress('Saving exam configuration to Firestore...');
       await db.collection('exams').doc('active').set(payload);
       setExamConfig(payload);
@@ -121,6 +212,11 @@ const TrainerDashboard = () => {
       setSaving(false);
     }
   };
+
+  // Check Firebase status on mount
+  useEffect(() => {
+    checkFirebaseStatus();
+  }, []);
 
   return (
     <div className="min-h-screen bg-background">
@@ -231,8 +327,23 @@ const TrainerDashboard = () => {
                           placeholder="https://... (onedrive/sharepoint link)"
                           value={link}
                           onChange={(e) => updateLink(idx, e.target.value)}
+                          onPaste={(e) => {
+                            const pastedText = e.clipboardData.getData('text');
+                            if (pastedText) {
+                              updateLink(idx, pastedText);
+                            }
+                          }}
                           className="flex-1"
                         />
+                        <Button 
+                          size="sm" 
+                          variant="outline" 
+                          onClick={() => handlePaste(idx)}
+                          className="px-3"
+                          title="Paste from clipboard"
+                        >
+                          📋
+                        </Button>
                         {links.length > 1 && (
                           <Button size="sm" variant="ghost" onClick={() => removeLink(idx)}>Remove</Button>
                         )}
@@ -241,7 +352,67 @@ const TrainerDashboard = () => {
                     {links.length < 4 && (
                       <Button size="sm" variant="outline" onClick={addLink}>+ Add link</Button>
                     )}
-                    <p className="text-xs text-muted-foreground">Links should be viewable by anyone with the link.</p>
+                    <p className="text-xs text-muted-foreground">
+                      Links should be viewable by anyone with the link. 
+                      <br />
+                      💡 <strong>Tip:</strong> Click the 📋 button to paste from clipboard, or use Ctrl+V directly in the input field.
+                    </p>
+                  </div>
+
+                  {/* Firebase Status and Recovery */}
+                  <div className="space-y-3 pt-2">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <div className={`w-3 h-3 rounded-full ${
+                          firebaseStatus === 'connected' ? 'bg-success' : 
+                          firebaseStatus === 'disconnected' ? 'bg-destructive' : 'bg-muted'
+                        }`} />
+                        <span className="text-sm font-medium">
+                          Firebase: {firebaseStatus === 'connected' ? 'Connected' : 
+                                   firebaseStatus === 'disconnected' ? 'Disconnected' : 'Checking...'}
+                        </span>
+                      </div>
+                      <Button 
+                        size="sm" 
+                        variant="outline" 
+                        onClick={checkFirebaseStatus}
+                        disabled={saving}
+                      >
+                        Check Status
+                      </Button>
+                    </div>
+                    
+                    {firebaseStatus === 'disconnected' && (
+                      <div className="bg-warning/10 border border-warning/20 rounded-lg p-3">
+                        <div className="flex items-center gap-2 text-warning font-medium mb-2">
+                          <AlertTriangle className="w-4 h-4" />
+                          Firebase Connection Issue
+                        </div>
+                        <p className="text-xs text-warning mb-3">
+                          Your exam configuration will be saved locally. You can retry saving to Firebase when the connection is restored.
+                        </p>
+                        <div className="flex gap-2">
+                          <Button 
+                            size="sm" 
+                            variant="outline" 
+                            onClick={recoverFromLocalStorage}
+                            disabled={saving}
+                          >
+                            Recover from Backup
+                          </Button>
+                          {lastSavedConfig && (
+                            <Button 
+                              size="sm" 
+                              variant="default" 
+                              onClick={retryFirebaseSave}
+                              disabled={saving}
+                            >
+                              Retry Firebase Save
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <Button 
